@@ -21,11 +21,19 @@ POINT_COUNT = 8
 HWMON_ROOT = Path('/sys/class/hwmon')
 CURVE_DRIVER = 'asus_custom_fan_curve'
 FAN_DRIVER = 'asus'
+# numbers of the fans in the driver file names, e.g. pwm1_enable
+CPU_FAN = 1
+GPU_FAN = 2
+BOTH_FANS = (CPU_FAN, GPU_FAN)
 # coretemp is Intel, k10temp/zenpower are AMD: plenty of ASUS models run Ryzen
 TEMP_DRIVERS = ('coretemp', 'k10temp', 'zenpower')
 # labels that stand for the package temperature, in order of preference
 TEMP_LABELS = ('Package', 'Tctl', 'Tdie')
 PROFILE_PATH = Path('/sys/firmware/acpi/platform_profile')
+BOARD_PATH = Path('/sys/class/dmi/id/board_name')
+
+POWERCAP_ROOT = Path('/sys/class/powercap')
+THROTTLE_PATH = Path('/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_total_time_ms')
 
 BATTERY_ROOT = Path('/sys/class/power_supply')
 BATTERY_THRESHOLD_FILE = 'charge_control_end_threshold'
@@ -33,7 +41,8 @@ BATTERY_THRESHOLD_FILE = 'charge_control_end_threshold'
 CONFIG_PATH = Path('/etc/wattson.json')
 BINARY_PATH = Path('/usr/local/bin/wattson')
 TIMER_UNIT = 'wattson.timer'
-UNIT_PATH = Path('/etc/systemd/system') / TIMER_UNIT
+SYNC_UNIT = 'wattson-sync.service'
+UNIT_ROOT = Path('/etc/systemd/system')
 
 DEFAULT_FLOOR_PCT = 10
 # (temperature °C, speed %) — anything below the floor is raised to the floor
@@ -239,6 +248,31 @@ def platform_profile() -> str | None:
         return None
 
 
+def board_name() -> str | None:
+    """Model of the mainboard, e.g. ``FX707VV4``."""
+    return _read_str(BOARD_PATH)
+
+
+def read_power_limit() -> float | None:
+    """Power the CPU package is allowed to draw, in W. None when not reported.
+
+    The package may be listed twice, through MSR and through MMIO, with
+    different limits. The lowest one is in force.
+    """
+    limits = [
+        _read_int(source)
+        for zone in POWERCAP_ROOT.glob('intel-rapl*:0')
+        if _read_str(zone / 'name') == 'package-0'
+        for source in zone.glob('constraint_*_power_limit_uw')
+    ]
+    return min((limit / 1e6 for limit in limits if limit), default=None)
+
+
+def read_throttle_ms() -> int | None:
+    """How long the CPU has been slowed down by heat since boot, in ms."""
+    return _read_int(THROTTLE_PATH)
+
+
 def read_curve(fan: int = 1) -> list[tuple[int, int]]:
     """Curve currently held by the kernel: [(temperature, raw pwm), ...]."""
     directory = curve_dir()
@@ -325,11 +359,12 @@ def validate(floor_pct: int, points: list[tuple[int, int]]) -> None:
         previous_temp, previous_pwm = temp, pwm
 
 
-def curve_matches(floor_pct: int, points: list[tuple[int, int]]) -> bool:
+def curve_matches(floor_pct: int, points: list[tuple[int, int]],
+                  fans: tuple[int, ...] = BOTH_FANS) -> bool:
     """Already applied? Keeps the timer from poking WMI every 30 seconds."""
     wanted = effective_points(floor_pct, points)
     try:
-        for fan in (1, 2):
+        for fan in fans:
             if not curve_active(fan) or read_curve(fan) != wanted:
                 return False
     except HardwareError:
@@ -337,14 +372,15 @@ def curve_matches(floor_pct: int, points: list[tuple[int, int]]) -> bool:
     return True
 
 
-def apply_curve(floor_pct: int, points: list[tuple[int, int]], force: bool = False) -> bool:
+def apply_curve(floor_pct: int, points: list[tuple[int, int]], force: bool = False,
+                fans: tuple[int, ...] = BOTH_FANS) -> bool:
     """Write the curve and switch it on. True when something really changed."""
     validate(floor_pct, points)
-    if not force and curve_matches(floor_pct, points):
+    if not force and curve_matches(floor_pct, points, fans):
         return False
     directory = curve_dir()
     wanted = effective_points(floor_pct, points)
-    for fan in (1, 2):
+    for fan in fans:
         for index, (temp, pwm) in enumerate(wanted, start=1):
             _write(directory / f'pwm{fan}_auto_point{index}_temp', temp)
             _write(directory / f'pwm{fan}_auto_point{index}_pwm', pwm)
@@ -355,7 +391,7 @@ def apply_curve(floor_pct: int, points: list[tuple[int, int]], force: bool = Fal
 def reset_factory() -> None:
     """Restore the factory curve and automatic (enable=3 resets the points)."""
     directory = curve_dir()
-    for fan in (1, 2):
+    for fan in BOTH_FANS:
         _write(directory / f'pwm{fan}_enable', 3)
 
 
@@ -557,6 +593,7 @@ class Config:
     enabled: bool = True
     floor_pct: int = DEFAULT_FLOOR_PCT
     points: list[tuple[int, int]] = field(default_factory=lambda: list(DEFAULT_POINTS))
+    fan_sync: bool = False
     # the charge threshold is off by default: silently changing how an
     # already installed machine charges is not acceptable
     battery_enabled: bool = False
@@ -572,6 +609,7 @@ class Config:
             'enabled': self.enabled,
             'floor_pct': self.floor_pct,
             'points': [[temp, pwm] for temp, pwm in self.points],
+            'fan_sync': self.fan_sync,
             'battery_enabled': self.battery_enabled,
             'battery_threshold': self.battery_threshold,
             'lid_enabled': self.lid_enabled,
@@ -602,6 +640,8 @@ def load_config() -> Config:
             config.points = parsed
         except (TypeError, ValueError):
             pass
+    if isinstance(raw.get('fan_sync'), bool):
+        config.fan_sync = raw['fan_sync']
     if isinstance(raw.get('battery_enabled'), bool):
         config.battery_enabled = raw['battery_enabled']
     try:
@@ -708,11 +748,11 @@ def format_points(points: list[tuple[int, int]]) -> str:
 
 
 # --------------------------------------------------------------------------
-# autostart through systemd
+# services through systemd
 # --------------------------------------------------------------------------
 
 def autostart_installed() -> bool:
-    return UNIT_PATH.exists()
+    return (UNIT_ROOT / TIMER_UNIT).exists()
 
 
 def autostart_enabled() -> bool:
@@ -724,13 +764,29 @@ def autostart_enabled() -> bool:
 
 
 def set_autostart(enabled: bool) -> None:
-    if not autostart_installed():
+    """Switch the autostart on or off.
+
+    :param enabled: the wanted state.
+    """
+    _switch_unit(TIMER_UNIT, enabled)
+
+
+def set_fan_sync(enabled: bool) -> None:
+    """Start or stop the service that keeps both fans in step.
+
+    :param enabled: the wanted state.
+    """
+    _switch_unit(SYNC_UNIT, enabled)
+
+
+def _switch_unit(unit: str, enabled: bool) -> None:
+    if not (UNIT_ROOT / unit).exists():
         raise HardwareError(translate(
-            'unit {unit} is not installed — run install.sh first', unit=TIMER_UNIT,
+            'unit {unit} is not installed — run install.sh first', unit=unit,
         ))
     action = ['enable', '--now'] if enabled else ['disable', '--now']
     result = subprocess.run(
-        ['systemctl', *action, TIMER_UNIT],
+        ['systemctl', *action, unit],
         capture_output=True, text=True, check=False,
     )
     if result.returncode != 0:

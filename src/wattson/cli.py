@@ -7,11 +7,12 @@ import json
 import os
 import sys
 import time
+from typing import NoReturn
 
 from . import __version__, core, i18n
 from .i18n import translate
 
-PRIVILEGED_COMMANDS = {'apply', 'reset'}
+PRIVILEGED_COMMANDS = {'apply', 'reset', 'sync', 'cooling'}
 LANGUAGE_OPTION = '--lang'
 
 
@@ -206,7 +207,8 @@ def cmd_apply(args: argparse.Namespace) -> int:
         # service mode: curve and charge threshold are restored independently,
         # a missing subsystem must not take the other one down
         restored = []
-        if (config.enabled and core.supported()
+        # with synchronous speed on, the sync service restores the curve
+        if (config.enabled and not config.fan_sync and core.supported()
                 and core.apply_curve(config.floor_pct, config.points, force=args.force)):
             restored.append(translate('curve, floor {value} %', value=config.floor_pct))
         if (config.battery_enabled and core.battery_supported()
@@ -222,6 +224,10 @@ def cmd_apply(args: argparse.Namespace) -> int:
     points = core.parse_points(args.points) if args.points else config.points
     core.validate(floor, points)
 
+    # before the curve: a service still running would raise it again
+    if args.sync is not None:
+        config.fan_sync = args.sync == 'on'
+        core.set_fan_sync(config.fan_sync)
     changed = core.apply_curve(floor, points, force=args.force)
 
     config.enabled = True
@@ -239,13 +245,23 @@ def cmd_apply(args: argparse.Namespace) -> int:
 
 
 def cmd_reset(args: argparse.Namespace) -> int:
-    core.reset_factory()
     config = core.load_config()
+    if config.fan_sync:
+        core.set_fan_sync(False)
+        config.fan_sync = False
+    core.reset_factory()
     config.enabled = False
     core.save_config(config)
     if not args.quiet:
         print(translate('factory curve restored, automatic re-apply switched off'))
     return 0
+
+
+def cmd_sync(_args: argparse.Namespace) -> NoReturn:
+    """Keep both fans in step, this is what the sync service runs."""
+    from . import fansync
+
+    fansync.run()
 
 
 def cmd_battery(args: argparse.Namespace) -> int:
@@ -427,6 +443,29 @@ def cmd_power(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cooling(args: argparse.Namespace) -> int:
+    """Load the CPU and tell whether the heat gets away from it.
+
+    :param args: parsed ``cooling`` subcommand.
+    """
+    from . import cooling
+
+    if not args.json:
+        print(translate('All cores run at full load for {seconds} seconds...',
+                        seconds=cooling.TEST_SECONDS), flush=True)
+    report = cooling.measure()
+
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+
+    for line in (report.summary(), report.numbers(), report.advice(), ''):
+        print(line)
+    for cells in (cooling.column_titles(), *(sample.cells() for sample in report.samples)):
+        print('  '.join(f'{cell:<12}' for cell in cells).rstrip())
+    return 0
+
+
 def cmd_net(args: argparse.Namespace) -> int:
     from . import network
 
@@ -566,6 +605,9 @@ def build_parser() -> argparse.ArgumentParser:
                            help=translate(
                                '8 curve points, for instance '
                                '30:0,50:0,60:2,67:38,73:47,80:61,88:80,95:100'))
+    apply_cmd.add_argument('--sync', choices=['on', 'off'],
+                           help=translate('synchronous speed: both fans follow the hotter '
+                                          'of the CPU and the GPU'))
     apply_cmd.add_argument('--from-config', action='store_true',
                            help=translate('take everything from {path} (used by the service)',
                                           path=core.CONFIG_PATH))
@@ -574,6 +616,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser('reset', parents=[common],
                    help=translate('restore the factory curve (needs root)'))
+
+    sub.add_parser('sync', help=translate(
+        'keep both fans in step (used by the service)'))
 
     battery = sub.add_parser('battery', parents=[common],
                              help=translate('battery charge stop threshold'))
@@ -614,6 +659,11 @@ def build_parser() -> argparse.ArgumentParser:
                            help=translate('length of the measurement, 4 by default'))
     power_cmd.add_argument('--json', action='store_true',
                            help=translate('machine readable output'))
+
+    cooling_cmd = sub.add_parser('cooling', help=translate(
+        'check of the thermal paste and the heatsink (needs root)'))
+    cooling_cmd.add_argument('--json', action='store_true',
+                             help=translate('machine readable output'))
 
     net = sub.add_parser('net', parents=[common],
                          help=translate('network speed and traffic per application'))
@@ -659,9 +709,11 @@ def main(argv: list[str] | None = None) -> int:
         'status': cmd_status,
         'apply': cmd_apply,
         'reset': cmd_reset,
+        'sync': cmd_sync,
         'battery': cmd_battery,
         'lid': cmd_lid,
         'power': cmd_power,
+        'cooling': cmd_cooling,
         'net': cmd_net,
         'autostart': cmd_autostart,
         'config': cmd_config,

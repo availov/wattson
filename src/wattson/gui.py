@@ -1,7 +1,8 @@
 """Graphical interface built on GTK4.
 
-Five tabs: the fan curve, the battery charge stop threshold, an audit of
-the power consumers, network traffic and what closing the lid does.
+Six tabs: the fan curve, the battery charge stop threshold, an audit of
+the power consumers, network traffic, what closing the lid does and a check
+of the cooling.
 
 The window runs as an ordinary user: every sysfs write goes to a separate
 process through pkexec, which is what lets the GUI live under Wayland.
@@ -19,7 +20,7 @@ gi.require_version('Gtk', '4.0')
 
 from gi.repository import GLib, Gtk  # noqa: E402
 
-from . import __version__, core, i18n, lid, network, power  # noqa: E402
+from . import __version__, cooling, core, i18n, lid, network, power  # noqa: E402
 from .i18n import translate  # noqa: E402
 
 REFRESH_SECONDS = 2
@@ -49,6 +50,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._supported = core.supported()
         self._battery_supported = core.battery_supported()
         self._lid_supported = lid.supported()
+        self._cooling_supported = cooling.supported()
         # the monitor belongs to the application, so its totals survive a
         # language switch, which builds the window anew
         self._network = application.network
@@ -60,6 +62,7 @@ class MainWindow(Gtk.ApplicationWindow):
         notebook.append_page(self._build_power_tab(), Gtk.Label(label=translate('Power draw')))
         notebook.append_page(self._build_network_tab(), Gtk.Label(label=translate('Network')))
         notebook.append_page(self._build_lid_tab(), Gtk.Label(label=translate('Lid')))
+        notebook.append_page(self._build_cooling_tab(), Gtk.Label(label=translate('Cooling')))
         notebook.set_action_widget(self._build_language(), Gtk.PackType.END)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -85,6 +88,9 @@ class MainWindow(Gtk.ApplicationWindow):
         if not self._lid_supported:
             problems.append(translate('systemd-logind does not answer, the lid settings '
                                       'are unavailable'))
+        if not self._cooling_supported:
+            problems.append(translate('the cooling check needs an Intel CPU that reports '
+                                      'its power limit'))
         if problems:
             self._set_status(
                 translate('Unavailable: {problems}.', problems='; '.join(problems)),
@@ -104,6 +110,7 @@ class MainWindow(Gtk.ApplicationWindow):
         content = self._page()
         content.append(self._build_fan_live())
         content.append(self._build_floor(scroller))
+        content.append(self._build_sync())
         content.append(self._build_curve(scroller))
         content.append(self._build_fan_actions())
         scroller.set_child(content)
@@ -203,6 +210,19 @@ class MainWindow(Gtk.ApplicationWindow):
             self._effective_labels.append(effective)
 
         return self._frame(translate('Curve: °C → % of speed'), grid)
+
+    def _build_sync(self) -> Gtk.Widget:
+        box = self._section()
+
+        self._sync_check = Gtk.CheckButton(label=translate('Synchronous speed'))
+
+        box.append(self._sync_check)
+        box.append(self._hint(translate(
+            'Each fan normally follows its own chip only. With this on both fans run at '
+            'the speed the hotter of the CPU and the GPU needs, which cools better when '
+            'their heatsinks are connected.'
+        )))
+        return self._frame(translate('Both fans'), box)
 
     def _build_fan_actions(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -584,6 +604,70 @@ class MainWindow(Gtk.ApplicationWindow):
         return drop
 
     # ------------------------------------------------------------------
+    # layout: cooling
+    # ------------------------------------------------------------------
+
+    def _build_cooling_tab(self) -> Gtk.Widget:
+        scroller = self._scroller()
+        content = self._page()
+        content.append(self._build_cooling_result())
+        content.append(self._build_cooling_actions())
+
+        self._cooling_samples = self._section()
+        self._cooling_samples.append(self._hint(translate('No measurement taken yet')))
+        content.append(self._frame(translate('Measurements'), self._cooling_samples))
+
+        scroller.set_child(content)
+        return scroller
+
+    def _build_cooling_result(self) -> Gtk.Widget:
+        box = self._section()
+
+        self._cooling_summary = Gtk.Label(xalign=0, wrap=True)
+        self._cooling_summary.set_markup(
+            f'<b>{GLib.markup_escape_text(translate("No measurement taken yet"))}</b>'
+        )
+        self._cooling_details = Gtk.Label(xalign=0, wrap=True)
+        self._cooling_details.set_visible(False)
+
+        box.append(self._cooling_summary)
+        box.append(self._cooling_details)
+        box.append(self._hint(translate(
+            'The check tells whether the thermal paste has dried out and whether the '
+            'heatsink is clogged with dust. All cores run at full load for {seconds} '
+            'seconds, the CPU heats up to its limit and the fans get loud.',
+            seconds=cooling.TEST_SECONDS,
+        )))
+        box.append(self._hint(translate(
+            'Plug in the adapter, switch to the performance profile and close heavy '
+            'programs first. The verdict is a rule of thumb.'
+        )))
+        return self._frame(translate('Result'), box)
+
+    def _build_cooling_actions(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+
+        self._cooling_button = Gtk.Button(label=translate('Check (root)'))
+        self._cooling_button.add_css_class('suggested-action')
+        self._cooling_button.connect('clicked', self._on_cooling_check)
+
+        box.append(self._cooling_button)
+        return box
+
+    def _render_cooling(self, report: cooling.Report) -> None:
+        self._cooling_summary.set_markup(
+            f'<b>{GLib.markup_escape_text(report.summary())}</b>'
+        )
+        self._cooling_details.set_text(f'{report.numbers()}\n{report.advice()}')
+        self._cooling_details.set_visible(True)
+
+        self._clear(self._cooling_samples)
+        grid = self._table_grid(cooling.column_titles())
+        for row, sample in enumerate(report.samples, start=1):
+            self._table_row(grid, row, sample.cells())
+        self._cooling_samples.append(grid)
+
+    # ------------------------------------------------------------------
     # layout: the shared bottom of the window
     # ------------------------------------------------------------------
 
@@ -778,7 +862,8 @@ class MainWindow(Gtk.ApplicationWindow):
     def _set_sensitive(self, sensitive: bool) -> None:
         """Each tab is enabled only when its hardware is there."""
         fan_ready = sensitive and self._supported
-        for widget in (self._floor_scale, self._apply_button, self._reset_button):
+        for widget in (self._floor_scale, self._sync_check,
+                       self._apply_button, self._reset_button):
             widget.set_sensitive(fan_ready)
         for spin in self._temp_spins + self._pwm_spins:
             spin.set_sensitive(fan_ready)
@@ -792,6 +877,8 @@ class MainWindow(Gtk.ApplicationWindow):
                        self._lid_apply, self._lid_reset):
             widget.set_sensitive(lid_ready)
         self._update_lid_low()
+
+        self._cooling_button.set_sensitive(sensitive and self._cooling_supported)
 
         # the audit does not depend on ASUS hardware, but is locked while measuring
         self._set_power_busy(self._analysis_running or not sensitive)
@@ -830,6 +917,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
         self._suppress = True
         self._floor_scale.set_value(config.floor_pct)
+        self._sync_check.set_active(config.fan_sync)
         for spin_temp, spin_pwm, (temp, pwm) in zip(self._temp_spins, self._pwm_spins,
                                                     config.points):
             spin_temp.set_value(temp)
@@ -1097,7 +1185,7 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         self._run_privileged(
             ['apply', '--floor', str(floor), '--points', core.format_points(points),
-             '--force', '-q'],
+             '--sync', 'on' if self._sync_check.get_active() else 'off', '--force', '-q'],
             translate('Applied: floor {value} %, the curve is written to the kernel and '
                       'saved in {path}', value=floor, path=core.CONFIG_PATH),
         )
@@ -1106,6 +1194,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._run_privileged(
             ['reset', '-q'],
             translate('Factory curve restored, automatic re-apply switched off'),
+            on_success=lambda: self._sync_check.set_active(False),
         )
 
     def _on_battery_apply(self, _button: Gtk.Button) -> None:
@@ -1211,6 +1300,22 @@ class MainWindow(Gtk.ApplicationWindow):
             self._set_status(translate('Cannot parse the report: {error}', error=error),
                              error=True)
 
+    def _on_cooling_check(self, _button: Gtk.Button) -> None:
+        self._run_privileged(
+            ['cooling', '--json'],
+            translate('Cooling check finished'),
+            on_output=self._apply_cooling_json,
+            waiting=translate('Once confirmed, the check takes {seconds} seconds...',
+                              seconds=cooling.TEST_SECONDS),
+        )
+
+    def _apply_cooling_json(self, output: str) -> None:
+        try:
+            self._render_cooling(cooling.report_from_dict(json.loads(output)))
+        except (ValueError, TypeError, KeyError) as error:
+            self._set_status(translate('Cannot parse the report: {error}', error=error),
+                             error=True)
+
     def _on_autostart_toggled(self, switch: Gtk.Switch, _param) -> None:
         if self._suppress:
             return
@@ -1263,9 +1368,10 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _run_privileged(self, args: list[str], success: str,
                         on_success: Callable[[], None] | None = None,
-                        on_output: Callable[[str], None] | None = None) -> None:
+                        on_output: Callable[[str], None] | None = None,
+                        waiting: str | None = None) -> None:
         self._set_sensitive(False)
-        self._set_status(translate('Waiting for confirmation…'))
+        self._set_status(waiting or translate('Waiting for confirmation…'))
 
         def worker() -> None:
             try:

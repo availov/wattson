@@ -1,0 +1,11 @@
+[Unit]
+Description=Wattson: both fans follow the hotter of the CPU and the GPU
+
+[Service]
+ExecStart=/usr/local/bin/wattson sync
+Restart=on-failure
+RestartSec=5
+
+# the Autostart switch is this timer, so the service starts at boot only with it on
+[Install]
+WantedBy=wattson.timer

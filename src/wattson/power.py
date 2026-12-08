@@ -244,11 +244,18 @@ def _interrupt_snapshot() -> dict[str, tuple[int, str]]:
     return snapshot
 
 
-def _rapl_snapshot() -> int | None:
+def rapl_snapshot() -> int | None:
+    """Energy counter of the CPU package in µJ, None unless run by root."""
     return _read_int(RAPL_PACKAGE / 'energy_uj')
 
 
-def _rapl_watts(before: int | None, after: int | None, seconds: float) -> float | None:
+def rapl_watts(before: int | None, after: int | None, seconds: float) -> float | None:
+    """Average power of the CPU package between two readings of the counter.
+
+    :param before: earlier :func:`rapl_snapshot`.
+    :param after: later :func:`rapl_snapshot`.
+    :param seconds: time between them.
+    """
     if before is None or after is None or seconds <= 0:
         return None
     delta = after - before
@@ -286,7 +293,7 @@ def _connected_outputs() -> list[tuple[str, str, str]]:
     return outputs
 
 
-def _discrete_gpu() -> tuple[str, str] | None:
+def discrete_gpu() -> tuple[str, str] | None:
     """(pci address, runtime_status) of a discrete NVIDIA/AMD card."""
     for card, (pci, vendor) in _gpu_cards().items():
         if vendor in ('0x10de', '0x1002') and pci != '0000:00:02.0':
@@ -295,10 +302,14 @@ def _discrete_gpu() -> tuple[str, str] | None:
     return None
 
 
-def _nvidia_power() -> float | None:
+def nvidia_query(name: str) -> float | None:
+    """One reading of an NVIDIA card, None when it cannot be taken.
+
+    :param name: field of ``nvidia-smi --query-gpu``, e.g. ``power.draw``.
+    """
     try:
         result = subprocess.run(
-            ['nvidia-smi', '--query-gpu=power.draw', '--format=csv,noheader,nounits'],
+            ['nvidia-smi', f'--query-gpu={name}', '--format=csv,noheader,nounits'],
             capture_output=True, text=True, timeout=5, check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -342,14 +353,14 @@ def _current_modes() -> list[tuple[str, float, bool]]:
 # --------------------------------------------------------------------------
 
 def _check_discrete_gpu() -> list[Finding]:
-    discrete = _discrete_gpu()
+    discrete = discrete_gpu()
     if discrete is None:
         return []
     pci, status = discrete
     if status == 'suspended':
         return []   # asleep and drawing nothing — nothing to report
 
-    watts = _nvidia_power()
+    watts = nvidia_query('power.draw')
     outputs = [name for name, _card, vendor in _connected_outputs()
                if vendor in ('0x10de', '0x1002')]
     if outputs:
@@ -591,18 +602,18 @@ def analyze(seconds: float = SAMPLE_SECONDS) -> Report:
     battery_before = core.read_battery()
     processes_before = _process_snapshot()
     interrupts_before = _interrupt_snapshot()
-    rapl_before = _rapl_snapshot()
+    rapl_before = rapl_snapshot()
     started = time.monotonic()
 
     time.sleep(seconds)
 
     elapsed = time.monotonic() - started
-    rapl_after = _rapl_snapshot()
+    rapl_after = rapl_snapshot()
     interrupts_after = _interrupt_snapshot()
     processes_after = _process_snapshot()
     battery_after = core.read_battery()
 
-    report.package_watts = _rapl_watts(rapl_before, rapl_after, elapsed)
+    report.package_watts = rapl_watts(rapl_before, rapl_after, elapsed)
     if report.package_watts is None:
         report.notes.append(translate(
             'CPU package power was not measured: RAPL is readable by root only. '

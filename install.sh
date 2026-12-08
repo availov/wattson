@@ -80,11 +80,14 @@ fi
 install -m755 dist/wattson                     /usr/local/bin/wattson
 install -m644 data/wattson.service             /etc/systemd/system/
 install -m644 data/wattson.timer               /etc/systemd/system/
+install -m644 data/wattson-sync.service        /etc/systemd/system/
 install -m644 data/com.yura.wattson.policy     /usr/share/polkit-1/actions/
 install -m644 data/wattson.desktop             /usr/share/applications/
 
 systemctl daemon-reload
 /usr/local/bin/wattson config init
+# a running service has to pick up the new version
+systemctl try-restart wattson-sync.service
 
 # autostart was on in the old version — do not lose it silently while migrating
 if [ "$WAS_ENABLED" = yes ]; then
